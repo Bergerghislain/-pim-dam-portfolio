@@ -104,3 +104,18 @@ input {
   letter-spacing: 0.04em;
   color: #6a7b8c;
 }
+
+.error {
+  color: #8a1f1f;
+  background: #fdecec;
+  border: 1px solid #f0c2c2;
+  border-radius: 10px;
+  padding: 0.75rem 1rem;
+}
+
+.empty {
+  color: #526070;
+  background: rgba(255, 255, 255, 0.7);
+  border-radius: 10px;
+  padding: 0.75rem 1rem;
+}

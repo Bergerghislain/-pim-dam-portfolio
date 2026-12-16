@@ -1,68 +1,86 @@
-# PIM / DAM Portfolio
+# Product Data Portfolio (Mini-PIM + DAM + Orchestration)
 
-Portfolio monorepo aligned with product-data platform challenges (PIM modeling, enrichment workflows, DAM metadata, event-driven sync, orchestration UI).
+[![CI](https://github.com/Bergerghislain/-pim-dam-portfolio/actions/workflows/ci.yml/badge.svg)](https://github.com/Bergerghislain/-pim-dam-portfolio/actions/workflows/ci.yml)
 
-Built by **Ghislain THEUBO** as demonstrable side projects (not employer code).
+Portfolio monorepo by **Ghislain THEUBO** focused on product-data platform problems:
 
-## What's inside
+- complex product modeling (attributes, locales/scopes, variants)
+- enrichment workflows
+- event-driven catalog sync
+- DAM metadata enrichment (async + retries)
+- operator UX for orchestration
 
-| App | Stack | What it shows |
-|---|---|---|
-| `apps/mini-pim-api` | PHP 8.3 / Symfony 7 / Doctrine | Product model, attributes, variants, bulk enrichment, outbox events + webhook dispatch |
-| `apps/mini-pim-web` | React / TypeScript / Redux | Product browsing + bulk enrichment UI |
-| `apps/dam-service` | Python / FastAPI | Upload → metadata extraction → AI auto-tagging (mock LLM by default) → searchable catalog, retries, webhook receiver |
-| `apps/orchestration-dashboard` | React / TypeScript / Redux | Cross-API dashboard to visualize products/jobs/events and trigger workflows |
+> Inspired by PIM/DAM product challenges. This is personal demo code — not employer IP.
 
-## Quick start (local, no Docker)
+## Architecture
 
-### 1) Mini-PIM API
+```text
+mini-pim-web ──REST──▶ mini-pim-api (Symfony)
+                          │ outbox events
+                          ▼
+orchestration-dashboard ─▶ dam-service (FastAPI)
+```
+
+More detail: [`ARCHITECTURE.md`](./ARCHITECTURE.md) · interview talking points: [`docs/INTERVIEW.md`](./docs/INTERVIEW.md)
+
+## Repository map
+
+| Path | Role |
+|---|---|
+| `apps/mini-pim-api` | PHP 8.3 / Symfony 7 API + Doctrine |
+| `apps/mini-pim-web` | React / TypeScript / Redux UI |
+| `apps/dam-service` | Python FastAPI DAM pipeline |
+| `apps/orchestration-dashboard` | Cross-service operator dashboard |
+| `.github/workflows/ci.yml` | PHPUnit + pytest + frontend builds |
+
+## Quick start
+
+### Option A — Makefile
 
 ```bash
+make install
+make demo-seed
+# terminal 1
+make api
+# terminal 2
+make dam
+# terminal 3
+make web
+# terminal 4
+make dash
+```
+
+### Option B — manual
+
+```bash
+# API
 cd apps/mini-pim-api
 composer install
-# default DATABASE_URL is SQLite in .env
 php bin/console doctrine:schema:update --force
 php bin/console doctrine:fixtures:load --no-interaction
 php -S 127.0.0.1:8080 -t public
-```
 
-### 2) DAM service
-
-```bash
+# DAM
 cd apps/dam-service
-python3 -m venv .venv && source .venv/bin/activate
 pip install -r requirements.txt
 uvicorn app.main:app --reload --port 8090
+
+# UIs
+cd apps/mini-pim-web && npm ci && VITE_PIM_API_URL=http://127.0.0.1:8080 npm run dev
+cd apps/orchestration-dashboard && npm ci \
+  && VITE_PIM_API_URL=http://127.0.0.1:8080 VITE_DAM_API_URL=http://127.0.0.1:8090 npm run dev
 ```
 
-Optional: set `OPENAI_API_KEY` for real LLM tagging (otherwise deterministic mock tags).
-
-### 3) Frontends
-
-```bash
-cd apps/mini-pim-web
-npm install
-VITE_PIM_API_URL=http://127.0.0.1:8080 npm run dev
-```
-
-```bash
-cd apps/orchestration-dashboard
-npm install
-VITE_PIM_API_URL=http://127.0.0.1:8080 VITE_DAM_API_URL=http://127.0.0.1:8090 npm run dev
-```
-
-## Docker Compose
+### Docker (API + DAM + Postgres)
 
 ```bash
 docker compose up --build
 ```
 
 - PIM API: http://localhost:8080/api/health  
-- DAM API: http://localhost:8090/health  
+- DAM API docs: http://localhost:8090/docs  
 
-Frontends still run via Vite locally (lighter DX).
-
-## Key API endpoints
+## API highlights
 
 ### Mini-PIM
 - `GET/POST /api/products`
@@ -78,17 +96,31 @@ Frontends still run via Vite locally (lighter DX).
 - `GET /assets/{id}`
 - `GET /catalog/search?q=`
 - `POST /webhooks/catalog`
+- OpenAPI UI at `/docs`
 
-## Domain mapping (interview talking points)
+## Quality gates
 
-- **Product modeling**: SKU, family, localized/scopable attributes, variant axes  
-- **Enrichment workflows**: bulk job updates multiple products and emits events  
-- **Event-driven integration**: outbox table + webhook dispatch to external catalog/DAM  
-- **DAM AI enrichment**: async queue, retries, observability logs, searchable tags  
-- **Orchestration UX**: single dashboard to trigger and observe jobs across services  
+```bash
+make test    # Symfony PHPUnit + DAM pytest
+make build   # Vite production builds
+```
 
-## Notes
+CI runs on every push to `main`.
 
-- This is a **portfolio MVP**, intentionally bounded but production-shaped.  
-- No secrets committed. LLM calls are optional.  
-- Employer projects (Dassault, Gustave Roussy, etc.) are **not** included here.
+## Design choices
+
+1. **Outbox pattern** for product events (retryable integrations)
+2. **Explicit enrichment jobs** (auditable workflows)
+3. **Attribute model** with localizable/scopable flags
+4. **Async DAM workers** with attempt counters + structured logs
+5. **Mock LLM by default** (set `OPENAI_API_KEY` to enable real tagging)
+
+## Security / scope notes
+
+- Demo APIs are intentionally open (no auth) for local exploration
+- No production secrets committed
+- Optional OpenAI key stays in environment variables only
+
+## License
+
+MIT — see [`LICENSE`](./LICENSE)

@@ -9,29 +9,11 @@ services:
       - "5432:5432"
     volumes:
       - pgdata:/var/lib/postgresql/data
-
-  mini-pim-api:
-    image: php:8.3-cli
-    working_dir: /app
-    volumes:
-      - ./apps/mini-pim-api:/app
-    environment:
-      APP_ENV: dev
-      DATABASE_URL: postgresql://pim:pim@postgres:5432/pim?serverVersion=16&charset=utf8
-      CATALOG_WEBHOOK_URL: http://dam-service:8090/webhooks/catalog
-    command: >
-      bash -lc "apt-get update && apt-get install -y git unzip libpq-dev &&
-      docker-php-ext-install pdo_pgsql &&
-      curl -sS https://getcomposer.org/installer | php -- --install-dir=/usr/local/bin --filename=composer &&
-      composer install --no-interaction &&
-      php bin/console doctrine:database:create --if-not-exists &&
-      php bin/console doctrine:schema:update --force &&
-      php bin/console doctrine:fixtures:load --no-interaction &&
-      php -S 0.0.0.0:8080 -t public"
-    ports:
-      - "8080:8080"
-    depends_on:
-      - postgres
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U pim -d pim"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
 
   dam-service:
     image: python:3.12-slim
@@ -42,10 +24,44 @@ services:
     environment:
       DAM_STORAGE_DIR: /tmp/dam-storage
     command: >
-      bash -lc "pip install -r requirements.txt &&
+      bash -lc "pip install --no-cache-dir -r requirements.txt &&
       uvicorn app.main:app --host 0.0.0.0 --port 8090"
     ports:
       - "8090:8090"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8090/health')"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  mini-pim-api:
+    image: php:8.3-cli
+    working_dir: /app
+    volumes:
+      - ./apps/mini-pim-api:/app
+    environment:
+      APP_ENV: dev
+      APP_SECRET: portfolio_demo_secret
+      DATABASE_URL: postgresql://pim:pim@postgres:5432/pim?serverVersion=16&charset=utf8
+      CATALOG_WEBHOOK_URL: http://dam-service:8090/webhooks/catalog
+    command: >
+      bash -lc "apt-get update &&
+      apt-get install -y --no-install-recommends git unzip libpq-dev libzip-dev &&
+      docker-php-ext-install pdo_pgsql zip &&
+      curl -sS https://getcomposer.org/installer | php -- --install-dir=/usr/local/bin --filename=composer &&
+      composer config audit.block-insecure false &&
+      composer install --no-interaction &&
+      php bin/console doctrine:database:create --if-not-exists &&
+      php bin/console doctrine:schema:update --force &&
+      php bin/console doctrine:fixtures:load --no-interaction &&
+      php -S 0.0.0.0:8080 -t public"
+    ports:
+      - "8080:8080"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      dam-service:
+        condition: service_started
 
 volumes:
   pgdata:

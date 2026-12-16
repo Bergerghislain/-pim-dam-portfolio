@@ -50,6 +50,14 @@ function App() {
         <span className="status">{status}{message ? ` — ${message}` : ''}</span>
       </section>
 
+      {status === 'error' && (
+        <p className="error">API unreachable. Start Mini-PIM on :8080 then refresh.</p>
+      )}
+
+      {status === 'ready' && products.length === 0 && (
+        <p className="empty">No products yet. Load fixtures with <code>make demo-seed</code>.</p>
+      )}
+
       <section className="grid">
         {products.map((p) => (
           <article key={p.id} className={selectedIds.includes(p.id) ? 'card selected' : 'card'}>
@@ -67,6 +75,7 @@ function App() {
             <div className="meta">
               <h4>Values</h4>
               <ul>
+                {(p.values || []).length === 0 && <li>No values</li>}
                 {(p.values || []).map((v) => (
                   <li key={v.id}>
                     <strong>{v.attribute?.code}</strong>
@@ -77,6 +86,7 @@ function App() {
               </ul>
               <h4>Variants</h4>
               <ul>
+                {(p.variants || []).length === 0 && <li>No variants</li>}
                 {(p.variants || []).map((v) => (
                   <li key={v.id}>
                     {v.sku} — {JSON.stringify(v.axes)}

@@ -21,7 +21,16 @@ export type Product = {
 export const fetchProducts = createAsyncThunk('pim/fetchProducts', async () => {
   const res = await fetch(`${API}/api/products`)
   if (!res.ok) throw new Error('Failed to load products')
-  return (await res.json()) as Product[]
+  const data = (await res.json()) as Product[]
+  // List endpoint is lightweight; hydrate details for values/variants.
+  const detailed = await Promise.all(
+    data.map(async (p) => {
+      const detailRes = await fetch(`${API}/api/products/${p.id}`)
+      if (!detailRes.ok) return p
+      return (await detailRes.json()) as Product
+    }),
+  )
+  return detailed
 })
 
 export const enrichProducts = createAsyncThunk(

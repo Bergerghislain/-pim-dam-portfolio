@@ -34,15 +34,25 @@ class AttributeController extends AbstractController
     #[Route('', name: 'attributes_create', methods: ['POST'])]
     public function create(Request $request): JsonResponse
     {
-        $data = json_decode($request->getContent(), true) ?? [];
-        if (empty($data['code']) || empty($data['label'])) {
+        $data = json_decode($request->getContent(), true);
+        if (!is_array($data) || empty($data['code']) || empty($data['label'])) {
             return $this->json(['error' => 'code and label are required'], Response::HTTP_BAD_REQUEST);
+        }
+
+        if ($this->attributes->findOneBy(['code' => $data['code']])) {
+            return $this->json(['error' => 'Attribute code already exists'], Response::HTTP_CONFLICT);
+        }
+
+        $allowedTypes = ['text', 'number', 'boolean', 'select'];
+        $type = (string) ($data['type'] ?? 'text');
+        if (!in_array($type, $allowedTypes, true)) {
+            return $this->json(['error' => 'Invalid attribute type', 'allowed' => $allowedTypes], Response::HTTP_BAD_REQUEST);
         }
 
         $attribute = (new AttributeDefinition())
             ->setCode((string) $data['code'])
             ->setLabel((string) $data['label'])
-            ->setType((string) ($data['type'] ?? 'text'))
+            ->setType($type)
             ->setLocalizable((bool) ($data['localizable'] ?? false))
             ->setScopable((bool) ($data['scopable'] ?? false));
 

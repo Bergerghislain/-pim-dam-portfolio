@@ -1,6 +1,6 @@
 """DAM Metadata Enrichment Workflow.
 
-Upload → metadata extraction → AI auto-tagging (mockable LLM) → searchable catalog.
+Upload → metadata extraction → AI auto-tagging → searchable catalog.
 Event-driven via an in-memory queue with retries + structured logs.
 """
 
@@ -11,15 +11,17 @@ import logging
 import mimetypes
 import os
 import uuid
+from contextlib import asynccontextmanager
 from datetime import datetime, timezone
-from enum import Enum
 from pathlib import Path
 from typing import Any
 
 import aiofiles
 from fastapi import FastAPI, File, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel, Field
+
+from app.llm import Tagger, build_tagger
+from app.models import Asset, CatalogSearchResponse, JobStatus
 
 logging.basicConfig(
     level=logging.INFO,
@@ -30,96 +32,11 @@ logger = logging.getLogger("dam-service")
 STORAGE_DIR = Path(os.getenv("DAM_STORAGE_DIR", "/tmp/dam-storage"))
 STORAGE_DIR.mkdir(parents=True, exist_ok=True)
 MAX_RETRIES = int(os.getenv("DAM_MAX_RETRIES", "3"))
-USE_REAL_LLM = bool(os.getenv("OPENAI_API_KEY"))
 
-app = FastAPI(title="DAM Metadata Enrichment", version="1.0.0")
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
-
-
-class JobStatus(str, Enum):
-    queued = "queued"
-    processing = "processing"
-    completed = "completed"
-    failed = "failed"
-
-
-class Asset(BaseModel):
-    id: str
-    filename: str
-    content_type: str
-    size_bytes: int
-    storage_path: str
-    created_at: str
-    metadata: dict[str, Any] = Field(default_factory=dict)
-    tags: list[str] = Field(default_factory=list)
-    status: JobStatus = JobStatus.queued
-    attempts: int = 0
-    last_error: str | None = None
-
-
-class CatalogSearchResponse(BaseModel):
-    total: int
-    items: list[Asset]
-
-
-# In-memory catalog + queue (demo-friendly; swap for Redis/SQS in production)
 CATALOG: dict[str, Asset] = {}
 QUEUE: asyncio.Queue[str] = asyncio.Queue()
 WEBHOOK_EVENTS: list[dict[str, Any]] = []
-
-
-class MockLLM:
-    """Deterministic tagger used when OPENAI_API_KEY is absent."""
-
-    async def tag(self, filename: str, metadata: dict[str, Any]) -> list[str]:
-        await asyncio.sleep(0.05)
-        stem = Path(filename).stem.lower().replace("_", "-")
-        tags = {"asset", "auto-tagged"}
-        for token in stem.split("-"):
-            if len(token) > 2:
-                tags.add(token)
-        if metadata.get("content_type", "").startswith("image/"):
-            tags.update({"image", "visual", "dam"})
-        if "product" in stem:
-            tags.add("product-shot")
-        return sorted(tags)
-
-
-class OpenAILLM:
-    async def tag(self, filename: str, metadata: dict[str, Any]) -> list[str]:
-        # Optional real call; falls back to mock on any error.
-        try:
-            import httpx
-
-            prompt = (
-                "Return 5 short lowercase tags for a DAM asset named "
-                f"'{filename}' with metadata {metadata}. "
-                "Reply as comma-separated values only."
-            )
-            async with httpx.AsyncClient(timeout=20) as client:
-                response = await client.post(
-                    "https://api.openai.com/v1/chat/completions",
-                    headers={"Authorization": f"Bearer {os.environ['OPENAI_API_KEY']}"},
-                    json={
-                        "model": "gpt-4o-mini",
-                        "messages": [{"role": "user", "content": prompt}],
-                        "temperature": 0.2,
-                    },
-                )
-                response.raise_for_status()
-                content = response.json()["choices"][0]["message"]["content"]
-                return [t.strip().lower() for t in content.split(",") if t.strip()][:8]
-        except Exception as exc:  # noqa: BLE001
-            logger.warning("LLM call failed, using mock tags: %s", exc)
-            return await MockLLM().tag(filename, metadata)
-
-
-llm = OpenAILLM() if USE_REAL_LLM else MockLLM()
+llm: Tagger = build_tagger()
 
 
 def extract_metadata(filename: str, content_type: str, size: int) -> dict[str, Any]:
@@ -168,11 +85,31 @@ async def worker(name: str) -> None:
             QUEUE.task_done()
 
 
-@app.on_event("startup")
-async def startup() -> None:
-    for i in range(2):
-        asyncio.create_task(worker(str(i + 1)))
+@asynccontextmanager
+async def lifespan(_: FastAPI):
+    global llm
+    llm = build_tagger()
+    workers = [asyncio.create_task(worker(str(i + 1))) for i in range(2)]
     logger.info("DAM service ready storage=%s llm=%s", STORAGE_DIR, type(llm).__name__)
+    try:
+        yield
+    finally:
+        for task in workers:
+            task.cancel()
+
+
+app = FastAPI(
+    title="DAM Metadata Enrichment",
+    version="1.1.0",
+    description="Portfolio DAM pipeline: upload, enrich, search, webhook ingestion.",
+    lifespan=lifespan,
+)
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
 
 
 @app.get("/health")
@@ -209,7 +146,11 @@ async def upload_asset(file: UploadFile = File(...)) -> Asset:
         status=JobStatus.queued,
     )
     CATALOG[asset_id] = asset
-    await QUEUE.put(asset_id)
+    if os.getenv("DAM_SYNC_PROCESSING") == "1":
+        # Deterministic path for tests / local debugging.
+        await process_asset(asset_id)
+    else:
+        await QUEUE.put(asset_id)
     logger.info("enqueued asset=%s file=%s size=%s", asset_id, filename, size)
     return asset
 
@@ -240,7 +181,6 @@ async def search_catalog(q: str = "") -> CatalogSearchResponse:
 
 @app.post("/webhooks/catalog")
 async def catalog_webhook(payload: dict[str, Any]) -> dict[str, Any]:
-    """Receives Mini-PIM outbox events (product.created/updated/enriched)."""
     event = {
         "received_at": datetime.now(timezone.utc).isoformat(),
         "payload": payload,
@@ -253,3 +193,17 @@ async def catalog_webhook(payload: dict[str, Any]) -> dict[str, Any]:
 @app.get("/webhooks/events")
 async def list_webhook_events() -> dict[str, Any]:
     return {"total": len(WEBHOOK_EVENTS), "items": WEBHOOK_EVENTS[-50:]}
+
+
+@app.delete("/demo/reset")
+async def reset_demo_state() -> dict[str, Any]:
+    """Test/demo helper to clear in-memory state."""
+    CATALOG.clear()
+    WEBHOOK_EVENTS.clear()
+    while not QUEUE.empty():
+        try:
+            QUEUE.get_nowait()
+            QUEUE.task_done()
+        except Exception:  # noqa: BLE001
+            break
+    return {"reset": True}

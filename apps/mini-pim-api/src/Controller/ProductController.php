@@ -2,13 +2,8 @@
 
 namespace App\Controller;
 
-use App\Entity\OutboxEvent;
-use App\Entity\Product;
-use App\Entity\ProductValue;
-use App\Entity\ProductVariant;
-use App\Repository\AttributeDefinitionRepository;
 use App\Repository\ProductRepository;
-use Doctrine\ORM\EntityManagerInterface;
+use App\Service\ProductWriter;
 use Symfony\Bundle\FrameworkBundle\Controller\AbstractController;
 use Symfony\Component\HttpFoundation\JsonResponse;
 use Symfony\Component\HttpFoundation\Request;
@@ -21,8 +16,7 @@ class ProductController extends AbstractController
 {
     public function __construct(
         private readonly ProductRepository $products,
-        private readonly AttributeDefinitionRepository $attributes,
-        private readonly EntityManagerInterface $em,
+        private readonly ProductWriter $writer,
         private readonly SerializerInterface $serializer,
     ) {
     }
@@ -31,50 +25,42 @@ class ProductController extends AbstractController
     public function list(): JsonResponse
     {
         $items = $this->products->findBy([], ['updatedAt' => 'DESC']);
-        $json = $this->serializer->serialize($items, 'json', ['groups' => ['product:list']]);
 
-        return new JsonResponse($json, Response::HTTP_OK, [], true);
+        return $this->serialized($items, ['product:list']);
     }
 
-    #[Route('/{id}', name: 'products_get', methods: ['GET'])]
+    #[Route('/{id}', name: 'products_get', methods: ['GET'], requirements: ['id' => '\d+'])]
     public function get(int $id): JsonResponse
     {
         $product = $this->products->find($id);
         if (!$product) {
             return $this->json(['error' => 'Product not found'], Response::HTTP_NOT_FOUND);
         }
-        $json = $this->serializer->serialize($product, 'json', ['groups' => ['product:read']]);
 
-        return new JsonResponse($json, Response::HTTP_OK, [], true);
+        return $this->serialized($product, ['product:read']);
     }
 
     #[Route('', name: 'products_create', methods: ['POST'])]
     public function create(Request $request): JsonResponse
     {
-        $data = json_decode($request->getContent(), true) ?? [];
+        $data = json_decode($request->getContent(), true);
+        if (!is_array($data)) {
+            return $this->json(['error' => 'Invalid JSON body'], Response::HTTP_BAD_REQUEST);
+        }
         if (empty($data['sku']) || empty($data['name'])) {
             return $this->json(['error' => 'sku and name are required'], Response::HTTP_BAD_REQUEST);
         }
 
-        $product = (new Product())
-            ->setSku((string) $data['sku'])
-            ->setName((string) $data['name'])
-            ->setFamily((string) ($data['family'] ?? 'default'))
-            ->setStatus((string) ($data['status'] ?? 'draft'));
+        if ($this->products->findOneBy(['sku' => $data['sku']])) {
+            return $this->json(['error' => 'SKU already exists'], Response::HTTP_CONFLICT);
+        }
 
-        $this->applyValues($product, $data['values'] ?? []);
-        $this->applyVariants($product, $data['variants'] ?? []);
+        $product = $this->writer->create($data);
 
-        $this->em->persist($product);
-        $this->em->flush();
-        $this->emitProductEvent('product.created', $product);
-
-        $json = $this->serializer->serialize($product, 'json', ['groups' => ['product:read']]);
-
-        return new JsonResponse($json, Response::HTTP_CREATED, [], true);
+        return $this->serialized($product, ['product:read'], Response::HTTP_CREATED);
     }
 
-    #[Route('/{id}', name: 'products_update', methods: ['PUT', 'PATCH'])]
+    #[Route('/{id}', name: 'products_update', methods: ['PUT', 'PATCH'], requirements: ['id' => '\d+'])]
     public function update(int $id, Request $request): JsonResponse
     {
         $product = $this->products->find($id);
@@ -82,105 +68,33 @@ class ProductController extends AbstractController
             return $this->json(['error' => 'Product not found'], Response::HTTP_NOT_FOUND);
         }
 
-        $data = json_decode($request->getContent(), true) ?? [];
-        if (isset($data['name'])) {
-            $product->setName((string) $data['name']);
-        }
-        if (isset($data['family'])) {
-            $product->setFamily((string) $data['family']);
-        }
-        if (isset($data['status'])) {
-            $product->setStatus((string) $data['status']);
-        }
-        if (isset($data['values'])) {
-            foreach ($product->getValues()->toArray() as $value) {
-                $product->getValues()->removeElement($value);
-                $this->em->remove($value);
-            }
-            $this->applyValues($product, $data['values']);
-        }
-        if (isset($data['variants'])) {
-            foreach ($product->getVariants()->toArray() as $variant) {
-                $product->getVariants()->removeElement($variant);
-                $this->em->remove($variant);
-            }
-            $this->applyVariants($product, $data['variants']);
+        $data = json_decode($request->getContent(), true);
+        if (!is_array($data)) {
+            return $this->json(['error' => 'Invalid JSON body'], Response::HTTP_BAD_REQUEST);
         }
 
-        $product->touch();
-        $this->em->flush();
-        $this->emitProductEvent('product.updated', $product);
+        $product = $this->writer->update($product, $data);
 
-        $json = $this->serializer->serialize($product, 'json', ['groups' => ['product:read']]);
-
-        return new JsonResponse($json, Response::HTTP_OK, [], true);
+        return $this->serialized($product, ['product:read']);
     }
 
-    #[Route('/{id}', name: 'products_delete', methods: ['DELETE'])]
+    #[Route('/{id}', name: 'products_delete', methods: ['DELETE'], requirements: ['id' => '\d+'])]
     public function delete(int $id): JsonResponse
     {
         $product = $this->products->find($id);
         if (!$product) {
             return $this->json(['error' => 'Product not found'], Response::HTTP_NOT_FOUND);
         }
-        $sku = $product->getSku();
-        $this->em->remove($product);
-        $this->em->flush();
 
-        $event = (new OutboxEvent())
-            ->setType('product.deleted')
-            ->setPayload(['sku' => $sku, 'id' => $id]);
-        $this->em->persist($event);
-        $this->em->flush();
+        $this->writer->delete($product);
 
         return $this->json(['deleted' => true]);
     }
 
-    private function applyValues(Product $product, array $values): void
+    private function serialized(mixed $data, array $groups, int $status = Response::HTTP_OK): JsonResponse
     {
-        foreach ($values as $row) {
-            $code = $row['attribute'] ?? $row['code'] ?? null;
-            if (!$code) {
-                continue;
-            }
-            $attribute = $this->attributes->findOneBy(['code' => $code]);
-            if (!$attribute) {
-                continue;
-            }
-            $value = (new ProductValue())
-                ->setAttribute($attribute)
-                ->setData((string) ($row['data'] ?? ''))
-                ->setLocale($row['locale'] ?? null)
-                ->setScope($row['scope'] ?? null);
-            $product->addValue($value);
-        }
-    }
+        $json = $this->serializer->serialize($data, 'json', ['groups' => $groups]);
 
-    private function applyVariants(Product $product, array $variants): void
-    {
-        foreach ($variants as $row) {
-            if (empty($row['sku'])) {
-                continue;
-            }
-            $variant = (new ProductVariant())
-                ->setSku((string) $row['sku'])
-                ->setAxes((array) ($row['axes'] ?? []));
-            $product->addVariant($variant);
-        }
-    }
-
-    private function emitProductEvent(string $type, Product $product): void
-    {
-        $event = (new OutboxEvent())
-            ->setType($type)
-            ->setPayload([
-                'id' => $product->getId(),
-                'sku' => $product->getSku(),
-                'name' => $product->getName(),
-                'status' => $product->getStatus(),
-                'family' => $product->getFamily(),
-            ]);
-        $this->em->persist($event);
-        $this->em->flush();
+        return new JsonResponse($json, $status, [], true);
     }
 }
