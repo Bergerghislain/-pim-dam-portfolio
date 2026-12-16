@@ -22,7 +22,7 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt
       - name: Run tests
-        run: pytest -q
+        run: PYTHONPATH=. pytest -q
 
   pim-api-tests:
     name: Mini-PIM API (Symfony)
@@ -32,7 +32,7 @@ jobs:
         working-directory: apps/mini-pim-api
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-php@v4
+      - uses: shivammathur/setup-php@v2
         with:
           php-version: "8.3"
           extensions: mbstring, xml, curl, sqlite3, zip
